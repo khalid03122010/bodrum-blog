@@ -1,0 +1,15 @@
+name = "bodrum-blog"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[assets]
+directory = "."
+binding = "ASSETS"
+
+[[durable_objects.bindings]]
+name = "BODRUM_ROOM"
+class_name = "BodrumRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BodrumRoom"]
