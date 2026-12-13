@@ -450,6 +450,10 @@
     newPostCategory: 'stress',
     newPostContent: '',
     chatMessageInput: '',
+    replyingToMsg: null,
+    editingChatMsg: null,
+    editPostCategory: 'stress',
+    editPostContent: '',
     regAlias: '',
     regEmail: '',
     regPassword: '',
@@ -462,7 +466,8 @@
     newEmailInput: '',
     ownerSection: 'all',
     lastChatRenderSignature: '',
-    serverConnected: false
+    serverConnected: false,
+    pushEnabled: false
   };
 
   let broadcastChannel = null;
@@ -473,10 +478,44 @@
   let serverAvailable = false;
   let cloudDbUrl = '';
   let cloudEventSource = null;
+  let swRegistration = null;
 
   function t(key) {
     const dict = I18N[state.lang] || I18N.ar;
     return dict[key] !== undefined ? dict[key] : (I18N.ar[key] || key);
+  }
+
+
+  function normSearch(str) {
+    return String(str || '')
+      .toLowerCase()
+      .replace(/[أإآ]/g, 'ا')
+      .replace(/ة/g, 'ه')
+      .replace(/ى/g, 'ي')
+      .trim();
+  }
+
+  function canEditPost(post) {
+    if (!post || !state.currentUser) return false;
+    const isMe = post.authorId === state.currentUser.id || post.authorAlias === state.currentUser.alias;
+    if (!isMe) return false;
+    const ageMs = Date.now() - new Date(post.createdAt).getTime();
+    return ageMs >= 0 && ageMs <= 24 * 60 * 60 * 1000;
+  }
+
+  function canDeleteMessage(msg) {
+    if (!msg || !state.currentUser) return false;
+    if (state.currentUser.isOwner) return true;
+    if (msg.senderAlias !== state.currentUser.alias) return false;
+    const ageMs = Date.now() - new Date(msg.createdAt).getTime();
+    return ageMs >= 0 && ageMs <= 24 * 60 * 60 * 1000;
+  }
+
+  function canEditMessage(msg) {
+    if (!msg || !state.currentUser) return false;
+    if (msg.senderAlias !== state.currentUser.alias) return false;
+    const ageMs = Date.now() - new Date(msg.createdAt).getTime();
+    return ageMs >= 0 && ageMs <= 15 * 60 * 1000;
   }
 
   function escapeHtml(str) {
@@ -768,6 +807,61 @@
     } catch (_) {}
   }
 
+
+  function urlBase64ToUint8Array(base64String) {
+    const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+    const rawData = atob(base64);
+    const outputArray = new Uint8Array(rawData.length);
+    for (let i = 0; i < rawData.length; ++i) {
+      outputArray[i] = rawData.charCodeAt(i);
+    }
+    return outputArray;
+  }
+
+  async function syncPushSubscription(requestPrompt = false) {
+    if (!serverAvailable || !('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      return false;
+    }
+    try {
+      if (!swRegistration) {
+        swRegistration = await navigator.serviceWorker.register('/sw.js');
+      }
+      await navigator.serviceWorker.ready;
+
+      let perm = Notification.permission;
+      if (perm === 'default' && requestPrompt) {
+        perm = await Notification.requestPermission();
+      }
+      if (perm !== 'granted') {
+        state.pushEnabled = false;
+        return false;
+      }
+
+      let sub = await swRegistration.pushManager.getSubscription();
+      if (!sub) {
+        const keyRes = await fetch('/api/vapid-key', { cache: 'no-store' });
+        if (!keyRes.ok) return false;
+        const keyData = await keyRes.json();
+        if (!keyData || !keyData.publicKey) return false;
+        sub = await swRegistration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(keyData.publicKey)
+        });
+      }
+
+      if (sub && state.currentUser) {
+        await sendServerAction('savePushSub', {
+          alias: state.currentUser.alias,
+          subscription: sub.toJSON()
+        });
+        state.pushEnabled = true;
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   async function initServerSync() {
     if (!location.protocol.startsWith('http')) return;
     try {
@@ -783,7 +877,15 @@
         serverAvailable = true;
         state.serverConnected = true;
         applyServerDb(data.db);
+        if (state.currentUser && !db.users.some(u => u.id === state.currentUser.id || u.alias === state.currentUser.alias)) {
+          const aLower = (state.currentUser.alias || '').toLowerCase();
+          const eLower = (state.currentUser.email || '').toLowerCase();
+          if (state.currentUser.isOwner || (!db.bannedAliases.includes(aLower) && !db.bannedEmails.includes(eLower))) {
+            sendServerAction('upsertUser', { user: state.currentUser });
+          }
+        }
         connectWebSocket();
+        syncPushSubscription(false).then(() => { if (!isInputFocused()) render(); });
       }
     } catch (_) {
       serverAvailable = false;
@@ -1097,7 +1199,7 @@
   }
 
   // Auth Actions
-  function handleRegister(e) {
+  async function handleRegister(e) {
     e.preventDefault();
     const alias = state.regAlias.trim();
     const email = state.regEmail.trim().toLowerCase();
@@ -1150,6 +1252,7 @@
     db.users.push(newUser);
     logActivity(alias, 'إنشاء حساب جديد');
     saveDb();
+    if (!serverAvailable) await initServerSync();
     sendServerAction('register', { user: newUser });
 
     state.currentUser = newUser;
@@ -1158,10 +1261,11 @@
     state.regAlias = '';
     state.regEmail = '';
     state.regPassword = '';
+    syncPushSubscription(false);
     render();
   }
 
-  function handleLogin(e) {
+  async function handleLogin(e) {
     e.preventDefault();
     const alias = state.loginAlias.trim();
     const email = state.loginEmail.trim().toLowerCase();
@@ -1202,6 +1306,7 @@
       }
       logActivity(owner.alias, 'تسجيل دخول');
       saveDb();
+      if (!serverAvailable) await initServerSync();
       sendServerAction('upsertUser', { user: owner });
       state.currentUser = owner;
       saveSession(owner);
@@ -1233,6 +1338,7 @@
     found.lastSeen = new Date().toISOString();
     logActivity(found.alias, 'تسجيل دخول');
     saveDb();
+    if (!serverAvailable) await initServerSync();
     sendServerAction('upsertUser', { user: found });
 
     state.currentUser = found;
@@ -1241,6 +1347,7 @@
     state.loginAlias = '';
     state.loginEmail = '';
     state.loginPassword = '';
+    syncPushSubscription(false);
     render();
   }
 
@@ -1309,14 +1416,35 @@
     const text = state.chatMessageInput.trim();
     if (!text) return;
 
-    const isAccepted = getFriendshipStatus(state.currentUser.alias, partner) === 'accepted' || state.currentUser.isOwner;
-    if (!isAccepted && getRemainingPreFriendMessages(state.currentUser.alias, partner) <= 0) {
-      showToast('error', t('preFriendLimitError'));
+    if (!state.currentUser.isOwner && containsRuleViolation(text)) {
+      showToast('error', t('ruleViolationAlert'));
       return;
     }
 
-    if (!state.currentUser.isOwner && containsRuleViolation(text)) {
-      showToast('error', t('ruleViolationAlert'));
+    if (state.editingChatMsg) {
+      const targetMsg = db.messages.find(m => m.id === state.editingChatMsg.id);
+      if (targetMsg && canEditMessage(targetMsg)) {
+        targetMsg.text = text;
+        targetMsg.edited = true;
+        targetMsg.editedAt = new Date().toISOString();
+        saveDb();
+        sendServerAction('editMessage', {
+          msgId: targetMsg.id,
+          text,
+          senderAlias: state.currentUser.alias
+        });
+      }
+      state.editingChatMsg = null;
+      state.chatMessageInput = '';
+      render();
+      const inputEl = document.getElementById('chatInputField');
+      if (inputEl) inputEl.focus();
+      return;
+    }
+
+    const isAccepted = getFriendshipStatus(state.currentUser.alias, partner) === 'accepted' || state.currentUser.isOwner;
+    if (!isAccepted && getRemainingPreFriendMessages(state.currentUser.alias, partner) <= 0) {
+      showToast('error', t('preFriendLimitError'));
       return;
     }
 
@@ -1332,6 +1460,8 @@
       senderAlias: state.currentUser.alias,
       receiverAlias: partner,
       text,
+      replyTo: state.replyingToMsg ? { ...state.replyingToMsg } : null,
+      reactions: {},
       delivered: serverAvailable || isUserOnline(partnerObj),
       read: false,
       createdAt: new Date().toISOString()
@@ -1342,14 +1472,120 @@
     saveDb();
     sendServerAction('sendMessage', { msg });
 
+    const hadReply = !!state.replyingToMsg;
+    state.replyingToMsg = null;
     state.chatMessageInput = '';
     state.chatIsAtBottom = true;
+    if (hadReply) {
+      render();
+      const inputEl = document.getElementById('chatInputField');
+      if (inputEl) inputEl.focus();
+    } else {
+      const inputEl = document.getElementById('chatInputField');
+      if (inputEl) {
+        inputEl.value = '';
+        inputEl.style.height = 'auto';
+        inputEl.focus();
+      }
+      updateChatThreadDomOnly();
+    }
+  }
+
+  function handleSaveEditPost(e) {
+    e.preventDefault();
+    if (!state.currentUser || !state.modal || state.modal.type !== 'editPost') return;
+    const post = db.posts.find(p => p.id === state.modal.postId);
+    if (!post || !canEditPost(post)) {
+      state.modal = null;
+      render();
+      return;
+    }
+    const content = state.editPostContent.trim();
+    if (!content) return;
+    if (containsRuleViolation(content)) {
+      showToast('error', t('ruleViolationAlert'));
+      return;
+    }
+    post.content = content;
+    post.category = state.editPostCategory;
+    post.editedAt = new Date().toISOString();
+    saveDb();
+    sendServerAction('editPost', {
+      postId: post.id,
+      content,
+      category: post.category,
+      authorAlias: state.currentUser.alias
+    });
+    state.modal = null;
+    showToast('success', 'تم تعديل المنشور ✓');
+    render();
+  }
+
+  function handleReactMessage(msgId, emoji) {
+    if (!state.currentUser || !msgId || !emoji) return;
+    const msg = db.messages.find(m => m.id === msgId);
+    if (!msg) return;
+    if (!msg.reactions || typeof msg.reactions !== 'object') msg.reactions = {};
+    const me = state.currentUser.alias;
+    const list = Array.isArray(msg.reactions[emoji]) ? msg.reactions[emoji] : [];
+    if (list.includes(me)) {
+      const next = list.filter(a => a !== me);
+      if (next.length > 0) msg.reactions[emoji] = next;
+      else delete msg.reactions[emoji];
+    } else {
+      msg.reactions[emoji] = [...list, me];
+    }
+    saveDb();
+    sendServerAction('reactMessage', { msgId, emoji, alias: me });
+    if (state.modal && state.modal.type === 'msgActions') state.modal = null;
+    renderModal();
+    updateChatThreadDomOnly();
+  }
+
+  function handleDeleteChatMsg(msgId) {
+    if (!state.currentUser || !msgId) return;
+    const msg = db.messages.find(m => m.id === msgId);
+    if (!msg || !canDeleteMessage(msg)) return;
+    db.messages = db.messages.filter(m => m.id !== msgId);
+    saveDb();
+    sendServerAction('deleteMessage', {
+      msgId,
+      requesterAlias: state.currentUser.alias,
+      isOwner: !!state.currentUser.isOwner
+    });
+    if (state.modal && state.modal.type === 'msgActions') state.modal = null;
+    renderModal();
+    updateChatThreadDomOnly();
+  }
+
+  function startReplyToMsg(msgId) {
+    const msg = db.messages.find(m => m.id === msgId);
+    if (!msg) return;
+    state.editingChatMsg = null;
+    state.replyingToMsg = {
+      id: msg.id,
+      senderAlias: msg.senderAlias,
+      text: String(msg.text || '').slice(0, 120)
+    };
+    state.modal = null;
+    render();
+    const inputEl = document.getElementById('chatInputField');
+    if (inputEl) inputEl.focus();
+  }
+
+  function startEditChatMsg(msgId) {
+    const msg = db.messages.find(m => m.id === msgId);
+    if (!msg || !canEditMessage(msg)) return;
+    state.replyingToMsg = null;
+    state.editingChatMsg = { id: msg.id, text: msg.text };
+    state.chatMessageInput = msg.text;
+    state.modal = null;
+    render();
     const inputEl = document.getElementById('chatInputField');
     if (inputEl) {
-      inputEl.value = '';
       inputEl.focus();
+      inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
     }
-    updateChatThreadDomOnly();
   }
 
   function getYearlyCount(record) {
@@ -1684,6 +1920,7 @@
           </div>
           <div class="post-actions-group">
             ${!isMe ? `<button type="button" data-action="open-report" data-alias="${escapeHtml(post.authorAlias)}" class="btn btn-sm btn-warn-soft">🚩 ${t('reportBtn')}</button>` : ''}
+            ${canEditPost(post) ? `<button type="button" data-action="open-edit-post" data-post-id="${post.id}" class="btn btn-sm btn-soft">✏️ تعديل</button>` : ''}
             ${canDelete ? `<button type="button" data-action="delete-post" data-post-id="${post.id}" class="btn btn-sm btn-danger-soft">🗑️ ${t('deletePostBtn')}</button>` : ''}
           </div>
         </div>
@@ -1692,12 +1929,20 @@
   }
 
   function buildSearchAndFeedHtml() {
-    const q = state.searchQuery.trim().toLowerCase();
+    const q = normSearch(state.searchQuery);
+    const knownUsersMap = new Map();
+    db.users.forEach(u => {
+      if (u && u.alias && !db.bannedAliases.includes(u.alias.toLowerCase())) {
+        knownUsersMap.set(u.alias, u);
+      }
+    });
+    db.posts.forEach(p => {
+      if (p && p.authorAlias && !knownUsersMap.has(p.authorAlias) && !db.bannedAliases.includes(p.authorAlias.toLowerCase())) {
+        knownUsersMap.set(p.authorAlias, { alias: p.authorAlias, avatar: p.authorAvatar || '🕊️' });
+      }
+    });
     const matchingUsers = q
-      ? db.users.filter(u =>
-          !db.bannedAliases.includes((u.alias || '').toLowerCase()) &&
-          (u.alias || '').toLowerCase().includes(q)
-        )
+      ? Array.from(knownUsersMap.values()).filter(u => normSearch(u.alias).includes(q))
       : [];
 
     const visiblePosts = db.posts.filter(p => {
@@ -1707,7 +1952,7 @@
       const authorObj = getUserByAlias(p.authorAlias);
       if (!canViewUserContent(authorObj)) return false;
       if (!q) return true;
-      return (p.authorAlias || '').toLowerCase().includes(q) || (p.content || '').toLowerCase().includes(q);
+      return normSearch(p.authorAlias).includes(q) || normSearch(p.content).includes(q);
     });
 
     return `
@@ -1805,14 +2050,37 @@
         else if (m.delivered) ticks = `<span>✓✓</span>`;
         else ticks = `<span>✓</span>`;
       }
+      const replyHtml = m.replyTo ? `
+        <div class="msg-reply-quote">
+          <div class="msg-reply-author">${escapeHtml(m.replyTo.senderAlias)}</div>
+          <div class="msg-reply-text">${escapeHtml(m.replyTo.text)}</div>
+        </div>
+      ` : '';
+      const reactionsObj = (m.reactions && typeof m.reactions === 'object') ? m.reactions : {};
+      const reactionEntries = Object.entries(reactionsObj).filter(([, list]) => Array.isArray(list) && list.length > 0);
+      const reactionsHtml = reactionEntries.length > 0 ? `
+        <div class="msg-reactions-row">
+          ${reactionEntries.map(([em, list]) => `
+            <button type="button" data-action="react-msg" data-msg-id="${m.id}" data-emoji="${escapeHtml(em)}" class="msg-reaction-pill ${list.includes(me) ? 'active' : ''}">
+              <span>${escapeHtml(em)}</span>
+              ${list.length > 1 ? `<span>${list.length}</span>` : ''}
+            </button>
+          `).join('')}
+        </div>
+      ` : '';
       return `
-        <div class="msg-row ${mine ? 'mine' : 'other'}">
-          <div class="msg-bubble">
-            <div>${escapeHtml(m.text)}</div>
-            <div class="msg-meta" dir="ltr">
-              <span>${formatShortTime(m.createdAt)}</span>
-              ${ticks}
+        <div class="msg-row ${mine ? 'mine' : 'other'}" data-msg-id="${m.id}">
+          <div class="msg-bubble-wrap">
+            <div class="msg-bubble">
+              ${replyHtml}
+              <div>${escapeHtml(m.text)}</div>
+              <div class="msg-meta" dir="ltr">
+                ${m.edited ? `<span style="opacity:0.75;font-size:9.5px;">(تم التعديل)</span>` : ''}
+                <span>${formatShortTime(m.createdAt)}</span>
+                ${ticks}
+              </div>
             </div>
+            ${reactionsHtml}
           </div>
         </div>
       `;
@@ -1885,8 +2153,26 @@
             ${buildChatBubblesHtml(me, partner)}
           </div>
 
+          ${state.editingChatMsg ? `
+            <div class="chat-compose-banner">
+              <div class="chat-compose-preview">
+                <div style="font-weight:800;color:var(--brand-400);">✏️ تعديل الرسالة</div>
+                <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0.85;">${escapeHtml(state.editingChatMsg.text)}</div>
+              </div>
+              <button type="button" data-action="cancel-chat-compose" class="modal-close" style="width:26px;height:26px;font-size:12px;">✕</button>
+            </div>
+          ` : (state.replyingToMsg ? `
+            <div class="chat-compose-banner">
+              <div class="chat-compose-preview">
+                <div style="font-weight:800;color:var(--brand-400);">↩️ رد على ${escapeHtml(state.replyingToMsg.senderAlias)}</div>
+                <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0.85;">${escapeHtml(state.replyingToMsg.text)}</div>
+              </div>
+              <button type="button" data-action="cancel-chat-compose" class="modal-close" style="width:26px;height:26px;font-size:12px;">✕</button>
+            </div>
+          ` : '')}
+
           <form id="chatMessageForm" class="chat-input-bar">
-            <input id="chatInputField" class="chat-input" type="text" autocomplete="off" value="${escapeHtml(state.chatMessageInput)}" placeholder="${t('chatPlaceholder')}" />
+            <textarea id="chatInputField" class="chat-input" rows="1" enterkeyhint="enter" autocomplete="off" placeholder="${t('chatPlaceholder')}">${escapeHtml(state.chatMessageInput)}</textarea>
             <button type="submit" class="chat-send-btn" aria-label="${t('sendBtn')}">
               <svg width="18" height="18" style="${state.lang === 'ar' ? 'transform:rotate(180deg);' : ''}" viewBox="0 0 24 24" fill="currentColor">
                 <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
@@ -1915,6 +2201,14 @@
           <h2 class="page-title">${t('chatsTitle')}</h2>
           ${renderReloadBtn()}
         </div>
+
+
+        ${serverAvailable && 'Notification' in window && Notification.permission === 'default' ? `
+          <div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--brand-50);border-color:var(--brand-400);">
+            <div style="font-size:12px;font-weight:700;">🔔 فعّل الإشعارات عشان توصلك الرسايل والموقع مقفول</div>
+            <button type="button" data-action="enable-push" class="btn btn-sm btn-primary" style="width:auto;height:36px;padding:0 12px;white-space:nowrap;">تفعيل</button>
+          </div>
+        ` : ''}
 
         ${incoming.map(req => {
           const sender = getUserByAlias(req.fromAlias);
@@ -2217,6 +2511,62 @@
           <button type="submit" class="btn btn-primary">${t('publishPostBtn')}</button>
         </form>
       `;
+    } else if (state.modal.type === 'editPost') {
+      content = `
+        <form id="editPostForm" class="modal-card">
+          <div class="modal-head">
+            <h3 style="margin:0;font-size:16px;font-weight:800;color:var(--brand-600);">✏️ تعديل الفضفضة</h3>
+            <button type="button" data-action="close-modal" class="modal-close">✕</button>
+          </div>
+          <div>
+            <span class="field-label">${t('postCategoryLabel')}</span>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              ${CATEGORIES.filter(c => c.id !== 'all').map(cat => `
+                <button type="button" data-action="pick-edit-post-cat" data-cat="${cat.id}" class="chip ${state.editPostCategory === cat.id ? 'active' : ''}">
+                  ${cat.icon} ${escapeHtml(cat[state.lang] || cat.ar)}
+                </button>
+              `).join('')}
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="editPostTextarea">${t('postContentLabel')}</label>
+            <textarea id="editPostTextarea" class="textarea-box" rows="4" placeholder="${t('postContentPlaceholder')}">${escapeHtml(state.editPostContent)}</textarea>
+          </div>
+          <button type="submit" class="btn btn-primary">${t('saveChangeBtn')}</button>
+        </form>
+      `;
+    } else if (state.modal.type === 'msgActions') {
+      const msg = db.messages.find(m => m.id === state.modal.msgId);
+      if (!msg) {
+        state.modal = null;
+        root.innerHTML = '';
+        return;
+      }
+      const quickEmojis = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
+      const allowEdit = canEditMessage(msg);
+      const allowDelete = canDeleteMessage(msg);
+      content = `
+        <div class="modal-card" style="gap:10px;">
+          <div class="modal-head">
+            <span style="font-size:13px;font-weight:800;color:var(--brand-600);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(msg.text).slice(0, 42)}</span>
+            <button type="button" data-action="close-modal" class="modal-close">✕</button>
+          </div>
+          <div class="emoji-bar">
+            ${quickEmojis.map(em => `
+              <button type="button" data-action="react-msg" data-msg-id="${msg.id}" data-emoji="${em}" class="emoji-react-btn">${em}</button>
+            `).join('')}
+          </div>
+          <div class="input-row">
+            <input id="customEmojiInput" class="input-box" type="text" placeholder="أو اكتب أي إيموجي هنا..." style="height:38px;font-size:13px;" />
+            <button type="button" data-action="send-custom-emoji" data-msg-id="${msg.id}" class="btn btn-sm btn-soft" style="height:38px;padding:0 12px;white-space:nowrap;">تفاعل</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            <button type="button" data-action="reply-msg" data-msg-id="${msg.id}" class="btn btn-outline" style="justify-content:flex-start;">↩️ رد على الرسالة</button>
+            ${allowEdit ? `<button type="button" data-action="edit-msg" data-msg-id="${msg.id}" class="btn btn-outline" style="justify-content:flex-start;">✏️ تعديل الرسالة</button>` : ''}
+            ${allowDelete ? `<button type="button" data-action="delete-msg" data-msg-id="${msg.id}" class="btn btn-danger-soft" style="height:40px;justify-content:flex-start;">🗑️ حذف الرسالة</button>` : ''}
+          </div>
+        </div>
+      `;
     } else if (state.modal.type === 'report') {
       content = `
         <div class="modal-card">
@@ -2267,6 +2617,17 @@
                 <button type="button" data-action="update-avatar" data-avatar="${av}" class="avatar-option ${u.avatar === av ? 'selected' : ''}">${av}</button>
               `).join('')}
             </div>
+          </div>
+
+
+          <div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div>
+              <div style="font-size:12.5px;font-weight:800;">🔔 إشعارات الموبايل</div>
+              <div class="muted-text">${state.pushEnabled ? 'مفعّلة — تصلك الرسايل حتى والموقع مغلق.' : ('Notification' in window && Notification.permission === 'denied' ? 'مرفوضة من إعدادات المتصفح.' : 'توصلك تنبيهات الرسايل وطلبات الصداقة فوراً.')}</div>
+            </div>
+            <button type="button" data-action="enable-push" class="btn btn-sm ${state.pushEnabled ? 'btn-success' : 'btn-primary'}" style="width:auto;height:auto;">
+              ${state.pushEnabled ? 'مفعّلة ✓' : 'تفعيل'}
+            </button>
           </div>
 
           <div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
@@ -2367,12 +2728,14 @@
     if (!app) return;
 
     if (!state.currentUser) {
+      document.body.classList.remove('in-chat');
       app.innerHTML = renderAuthScreen();
       renderModal();
       return;
     }
 
     const inChatThread = state.activeTab === 'chats' && !!state.activeChatPartner;
+    document.body.classList.toggle('in-chat', inChatThread);
     let body = '';
     if (state.activeTab === 'home') body = renderHomeTab();
     else if (state.activeTab === 'spaces') body = renderSpacesTab();
@@ -2510,6 +2873,18 @@
         renderModal();
         break;
       }
+      case 'enable-push':
+        syncPushSubscription(true).then(ok => {
+          if (ok) {
+            showToast('success', 'تم تفعيل الإشعارات بنجاح 🔔');
+          } else if ('Notification' in window && Notification.permission === 'denied') {
+            showToast('error', 'الإشعارات محظورة من إعدادات المتصفح — اسمح بها من قفل الرابط بالأعلى.');
+          } else {
+            showToast('info', 'يرجى السماح بالإشعارات عند ظهور الطلب.');
+          }
+          render();
+        });
+        break;
       case 'toggle-block':
         toggleBlockUser(target.getAttribute('data-alias'));
         break;
@@ -2520,6 +2895,49 @@
         break;
       case 'toggle-like':
         handleToggleLike(target.getAttribute('data-post-id'));
+        break;
+      case 'open-edit-post': {
+        const post = db.posts.find(p => p.id === target.getAttribute('data-post-id'));
+        if (post && canEditPost(post)) {
+          state.editPostCategory = post.category || 'stress';
+          state.editPostContent = post.content || '';
+          state.modal = { type: 'editPost', postId: post.id };
+          renderModal();
+        }
+        break;
+      }
+      case 'pick-edit-post-cat':
+        state.editPostCategory = target.getAttribute('data-cat');
+        renderModal();
+        break;
+      case 'react-msg':
+        handleReactMessage(target.getAttribute('data-msg-id'), target.getAttribute('data-emoji'));
+        break;
+      case 'send-custom-emoji': {
+        const inp = document.getElementById('customEmojiInput');
+        const val = (inp ? inp.value : '').trim();
+        if (val) {
+          const firstGlyph = Array.from(val)[0];
+          handleReactMessage(target.getAttribute('data-msg-id'), firstGlyph);
+        }
+        break;
+      }
+      case 'reply-msg':
+        startReplyToMsg(target.getAttribute('data-msg-id'));
+        break;
+      case 'edit-msg':
+        startEditChatMsg(target.getAttribute('data-msg-id'));
+        break;
+      case 'delete-msg':
+        handleDeleteChatMsg(target.getAttribute('data-msg-id'));
+        break;
+      case 'cancel-chat-compose':
+        state.replyingToMsg = null;
+        if (state.editingChatMsg) {
+          state.editingChatMsg = null;
+          state.chatMessageInput = '';
+        }
+        render();
         break;
       case 'delete-post':
         handleDeletePost(target.getAttribute('data-post-id'));
@@ -2623,6 +3041,7 @@
     else if (id === 'loginEmailInput') state.loginEmail = val;
     else if (id === 'loginPasswordInput') state.loginPassword = val;
     else if (id === 'newPostTextarea') state.newPostContent = val;
+    else if (id === 'editPostTextarea') state.editPostContent = val;
     else if (id === 'reportReasonInput' && state.modal) state.modal.reason = val;
     else if (id === 'newAliasField') state.newAliasInput = val;
     else if (id === 'newPasswordField') state.newPasswordInput = val;
@@ -2633,6 +3052,8 @@
       if (box) box.innerHTML = buildSearchAndFeedHtml();
     } else if (id === 'chatInputField') {
       state.chatMessageInput = val;
+      e.target.style.height = 'auto';
+      e.target.style.height = Math.min(e.target.scrollHeight, 110) + 'px';
       if (state.activeChatPartner && val.trim()) {
         const now = Date.now();
         if (now - lastTypingSentAt > 1600) {
@@ -2657,6 +3078,7 @@
     if (e.target.id === 'registerForm') handleRegister(e);
     else if (e.target.id === 'loginForm') handleLogin(e);
     else if (e.target.id === 'newPostForm') handlePublishPost(e);
+    else if (e.target.id === 'editPostForm') handleSaveEditPost(e);
     else if (e.target.id === 'chatMessageForm') handleSendChat(e);
   }
 
@@ -2665,6 +3087,7 @@
   function syncVisualViewport() {
     if (window.visualViewport) {
       document.documentElement.style.setProperty('--vvh', `${window.visualViewport.height}px`);
+      window.scrollTo(0, 0);
     }
   }
   if (window.visualViewport) {
@@ -2685,6 +3108,74 @@
       state.modal = null;
       renderModal();
     }
+  });
+
+
+  // Long-press & Swipe-right on chat messages
+  let msgTouchState = null;
+
+  document.addEventListener('touchstart', (e) => {
+    const row = e.target.closest('.msg-row[data-msg-id]');
+    if (!row || e.target.closest('button')) return;
+    const touch = e.touches[0];
+    if (!touch) return;
+    const msgId = row.getAttribute('data-msg-id');
+    const timer = setTimeout(() => {
+      if (msgTouchState && msgTouchState.msgId === msgId) {
+        msgTouchState.triggeredLongPress = true;
+        state.modal = { type: 'msgActions', msgId };
+        renderModal();
+      }
+    }, 450);
+    msgTouchState = {
+      msgId,
+      row,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      dx: 0,
+      swiping: false,
+      triggeredLongPress: false,
+      timer
+    };
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    if (!msgTouchState) return;
+    const touch = e.touches[0];
+    if (!touch) return;
+    const dx = touch.clientX - msgTouchState.startX;
+    const dy = touch.clientY - msgTouchState.startY;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      clearTimeout(msgTouchState.timer);
+    }
+    if (!msgTouchState.triggeredLongPress && dx > 12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      msgTouchState.swiping = true;
+      msgTouchState.dx = Math.min(dx, 75);
+      msgTouchState.row.style.transition = 'none';
+      msgTouchState.row.style.transform = `translateX(${msgTouchState.dx}px)`;
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchend', () => {
+    if (!msgTouchState) return;
+    clearTimeout(msgTouchState.timer);
+    const { row, swiping, dx, msgId } = msgTouchState;
+    msgTouchState = null;
+    if (row) {
+      row.style.transition = '';
+      row.style.transform = '';
+    }
+    if (swiping && dx >= 52) {
+      startReplyToMsg(msgId);
+    }
+  }, { passive: true });
+
+  document.addEventListener('contextmenu', (e) => {
+    const row = e.target.closest('.msg-row[data-msg-id]');
+    if (!row) return;
+    e.preventDefault();
+    state.modal = { type: 'msgActions', msgId: row.getAttribute('data-msg-id') };
+    renderModal();
   });
 
   setInterval(() => {
