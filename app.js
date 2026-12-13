@@ -467,7 +467,10 @@
     ownerSection: 'all',
     lastChatRenderSignature: '',
     serverConnected: false,
-    pushEnabled: false
+    pushEnabled: false,
+    onlineAliases: [],
+    selectedMsgId: null,
+    showCustomEmojiBar: false
   };
 
   let broadcastChannel = null;
@@ -767,6 +770,7 @@
       if (!res.ok) return null;
       const data = await res.json();
       if (data && data.ok && data.db) {
+        if (Array.isArray(data.onlineAliases)) state.onlineAliases = data.onlineAliases;
         applyServerDb(data.db);
       }
       return data;
@@ -783,13 +787,20 @@
       wsSocket = new WebSocket(`${wsProto}//${location.host}/api/ws`);
       wsSocket.onopen = () => {
         state.serverConnected = true;
+        if (state.currentUser) {
+          try { wsSocket.send(JSON.stringify({ type: 'presence', alias: state.currentUser.alias })); } catch (_) {}
+        }
         if (!isInputFocused()) render();
       };
       wsSocket.onmessage = (ev) => {
         try {
           const pkt = JSON.parse(ev.data);
           if (pkt && pkt.type === 'full_state' && pkt.db) {
+            if (Array.isArray(pkt.onlineAliases)) state.onlineAliases = pkt.onlineAliases;
             applyServerDb(pkt.db);
+          } else if (pkt && pkt.type === 'presence_update' && Array.isArray(pkt.onlineAliases)) {
+            state.onlineAliases = pkt.onlineAliases;
+            if (!isInputFocused()) render();
           } else if (pkt && pkt.type === 'typing' && state.currentUser && pkt.toAlias === state.currentUser.alias) {
             state.typingByPartner[pkt.fromAlias] = Date.now();
             if (state.activeTab === 'chats' && state.activeChatPartner === pkt.fromAlias) {
@@ -876,6 +887,7 @@
       if (data && data.ok && data.db) {
         serverAvailable = true;
         state.serverConnected = true;
+        if (Array.isArray(data.onlineAliases)) state.onlineAliases = data.onlineAliases;
         applyServerDb(data.db);
         if (state.currentUser && !db.users.some(u => u.id === state.currentUser.id || u.alias === state.currentUser.alias)) {
           const aLower = (state.currentUser.alias || '').toLowerCase();
@@ -991,6 +1003,7 @@
   function isUserOnline(userObj) {
     if (!userObj) return false;
     if (state.currentUser && state.currentUser.alias === userObj.alias) return true;
+    if (Array.isArray(state.onlineAliases) && state.onlineAliases.includes(userObj.alias)) return true;
     if (!userObj.lastSeen) return false;
     const diff = Date.now() - new Date(userObj.lastSeen).getTime();
     return diff >= 0 && diff < 120000;
@@ -1261,6 +1274,7 @@
     state.regAlias = '';
     state.regEmail = '';
     state.regPassword = '';
+    if (wsSocket && wsSocket.readyState === WebSocket.OPEN) { try { wsSocket.send(JSON.stringify({ type: 'presence', alias: newUser.alias })); } catch (_) {} }
     syncPushSubscription(false);
     render();
   }
@@ -1347,6 +1361,7 @@
     state.loginAlias = '';
     state.loginEmail = '';
     state.loginPassword = '';
+    if (wsSocket && wsSocket.readyState === WebSocket.OPEN) { try { wsSocket.send(JSON.stringify({ type: 'presence', alias: state.currentUser.alias })); } catch (_) {} }
     syncPushSubscription(false);
     render();
   }
@@ -1524,7 +1539,7 @@
   function handleReactMessage(msgId, emoji) {
     if (!state.currentUser || !msgId || !emoji) return;
     const msg = db.messages.find(m => m.id === msgId);
-    if (!msg) return;
+    if (!msg || msg.deleted) return;
     if (!msg.reactions || typeof msg.reactions !== 'object') msg.reactions = {};
     const me = state.currentUser.alias;
     const list = Array.isArray(msg.reactions[emoji]) ? msg.reactions[emoji] : [];
@@ -1535,27 +1550,31 @@
     } else {
       msg.reactions[emoji] = [...list, me];
     }
+    state.selectedMsgId = null;
+    state.showCustomEmojiBar = false;
     saveDb();
     sendServerAction('reactMessage', { msgId, emoji, alias: me });
-    if (state.modal && state.modal.type === 'msgActions') state.modal = null;
-    renderModal();
-    updateChatThreadDomOnly();
+    render();
   }
 
   function handleDeleteChatMsg(msgId) {
     if (!state.currentUser || !msgId) return;
     const msg = db.messages.find(m => m.id === msgId);
-    if (!msg || !canDeleteMessage(msg)) return;
-    db.messages = db.messages.filter(m => m.id !== msgId);
+    if (!msg || msg.deleted || !canDeleteMessage(msg)) return;
+    msg.deleted = true;
+    msg.deletedByOwner = !!(state.currentUser.isOwner && msg.senderAlias !== state.currentUser.alias);
+    msg.text = '';
+    msg.reactions = {};
+    msg.replyTo = null;
+    state.selectedMsgId = null;
+    state.showCustomEmojiBar = false;
     saveDb();
     sendServerAction('deleteMessage', {
       msgId,
       requesterAlias: state.currentUser.alias,
       isOwner: !!state.currentUser.isOwner
     });
-    if (state.modal && state.modal.type === 'msgActions') state.modal = null;
-    renderModal();
-    updateChatThreadDomOnly();
+    render();
   }
 
   function startReplyToMsg(msgId) {
@@ -1567,6 +1586,8 @@
       senderAlias: msg.senderAlias,
       text: String(msg.text || '').slice(0, 120)
     };
+    state.selectedMsgId = null;
+    state.showCustomEmojiBar = false;
     state.modal = null;
     render();
     const inputEl = document.getElementById('chatInputField');
@@ -1579,6 +1600,8 @@
     state.replyingToMsg = null;
     state.editingChatMsg = { id: msg.id, text: msg.text };
     state.chatMessageInput = msg.text;
+    state.selectedMsgId = null;
+    state.showCustomEmojiBar = false;
     state.modal = null;
     render();
     const inputEl = document.getElementById('chatInputField');
@@ -2031,12 +2054,12 @@
     `;
   }
 
-  function buildChatBubblesHtml(me, partnerAlias) {
+  function buildChatBubblesHtml(me, partnerAlias, isInspection = false) {
     const thread = db.messages.filter(
       m => (m.senderAlias === me && m.receiverAlias === partnerAlias) ||
            (m.senderAlias === partnerAlias && m.receiverAlias === me)
     );
-    const isTyping = (Date.now() - (state.typingByPartner[partnerAlias] || 0)) < 3200;
+    const isTyping = !isInspection && (Date.now() - (state.typingByPartner[partnerAlias] || 0)) < 3200;
 
     if (thread.length === 0 && !isTyping) {
       return `<div class="empty-box" style="color:var(--chat-meta);font-size:12px;font-weight:700;">${t('chatPlaceholder')}</div>`;
@@ -2044,55 +2067,32 @@
 
     const html = thread.map(m => {
       const mine = m.senderAlias === me;
+      const isSelected = state.selectedMsgId === m.id;
       let ticks = '';
-      if (mine) {
+      if (mine && !m.deleted) {
         if (m.read) ticks = `<span class="tick-read" title="Read">✓✓</span>`;
         else if (m.delivered) ticks = `<span>✓✓</span>`;
         else ticks = `<span>✓</span>`;
       }
-      const replyHtml = m.replyTo ? `
-        <div class="msg-reply-quote">
-          <div class="msg-reply-author">${escapeHtml(m.replyTo.senderAlias)}</div>
-          <div class="msg-reply-text">${escapeHtml(m.replyTo.text)}</div>
-        </div>
-      ` : '';
+      const senderTag = isInspection ? `<div style="font-size:10.5px;font-weight:800;color:var(--brand-400);margin-bottom:2px;">${escapeHtml(m.senderAlias)}</div>` : '';
+      if (m.deleted) {
+        const delText = m.deletedByOwner ? '🚫 لقد تم حذف هذه الرسالة بواسطة المالك' : '🚫 تم حذف هذه الرسالة';
+        return `<div class="msg-row ${mine ? 'mine' : 'other'}"><div class="msg-bubble-wrap"><div class="msg-bubble">${senderTag}<div class="msg-deleted">${delText}</div><div class="msg-meta" dir="ltr"><span>${formatShortTime(m.createdAt)}</span></div></div></div></div>`;
+      }
+      const replyHtml = m.replyTo
+        ? `<div class="msg-reply-quote"><div class="msg-reply-author">${escapeHtml(m.replyTo.senderAlias)}</div><div class="msg-reply-text">${escapeHtml(m.replyTo.text)}</div></div>`
+        : '';
       const reactionsObj = (m.reactions && typeof m.reactions === 'object') ? m.reactions : {};
       const reactionEntries = Object.entries(reactionsObj).filter(([, list]) => Array.isArray(list) && list.length > 0);
-      const reactionsHtml = reactionEntries.length > 0 ? `
-        <div class="msg-reactions-row">
-          ${reactionEntries.map(([em, list]) => `
-            <button type="button" data-action="react-msg" data-msg-id="${m.id}" data-emoji="${escapeHtml(em)}" class="msg-reaction-pill ${list.includes(me) ? 'active' : ''}">
-              <span>${escapeHtml(em)}</span>
-              ${list.length > 1 ? `<span>${list.length}</span>` : ''}
-            </button>
-          `).join('')}
-        </div>
-      ` : '';
-      return `
-        <div class="msg-row ${mine ? 'mine' : 'other'}" data-msg-id="${m.id}">
-          <div class="msg-bubble-wrap">
-            <div class="msg-bubble">
-              ${replyHtml}
-              <div>${escapeHtml(m.text)}</div>
-              <div class="msg-meta" dir="ltr">
-                ${m.edited ? `<span style="opacity:0.75;font-size:9.5px;">(تم التعديل)</span>` : ''}
-                <span>${formatShortTime(m.createdAt)}</span>
-                ${ticks}
-              </div>
-            </div>
-            ${reactionsHtml}
-          </div>
-        </div>
-      `;
+      const reactionsHtml = reactionEntries.length > 0
+        ? `<div class="msg-reactions-row">${reactionEntries.map(([em, list]) => `<button type="button" data-action="react-msg" data-msg-id="${m.id}" data-emoji="${escapeHtml(em)}" class="msg-reaction-pill ${list.includes(state.currentUser.alias) ? 'active' : ''}"><span>${escapeHtml(em)}</span>${list.length > 1 ? `<span>${list.length}</span>` : ''}</button>`).join('')}</div>`
+        : '';
+      return `<div class="msg-row ${mine ? 'mine' : 'other'} ${isSelected ? 'selected' : ''}" data-msg-id="${m.id}"><div class="msg-bubble-wrap"><div class="msg-bubble">${senderTag}${replyHtml}<div class="msg-text">${escapeHtml(m.text)}</div><div class="msg-meta" dir="ltr">${m.edited ? `<span style="opacity:0.75;font-size:9.5px;">(تم التعديل)</span>` : ''}<span>${formatShortTime(m.createdAt)}</span>${ticks}</div></div>${reactionsHtml}</div></div>`;
     }).join('');
 
-    const typingHtml = isTyping ? `
-      <div class="msg-row other">
-        <div class="msg-bubble" style="display:flex;gap:4px;align-items:center;padding:11px 14px;">
-          <span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span>
-        </div>
-      </div>
-    ` : '';
+    const typingHtml = isTyping
+      ? `<div class="msg-row other"><div class="msg-bubble" style="display:flex;gap:4px;align-items:center;padding:10px 12px;"><span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span></div></div>`
+      : '';
 
     return html + typingHtml;
   }
@@ -2100,6 +2100,44 @@
   function renderChatsTab() {
     const me = state.currentUser.alias;
     const isOwner = !!state.currentUser.isOwner;
+
+    if (isOwner && state.ownerViewingPair) {
+      const { userA, userB } = state.ownerViewingPair;
+      const cTheme = CHAT_THEMES[state.chatTheme] || CHAT_THEMES.dark;
+      const selMsg = state.selectedMsgId ? db.messages.find(m => m.id === state.selectedMsgId && !m.deleted) : null;
+      return `
+        <div class="chat-screen ${cTheme.cls}">
+          ${selMsg ? `
+            <div class="chat-header">
+              <div style="display:flex;align-items:center;gap:10px;">
+                <button type="button" data-action="deselect-msg" class="chat-header-btn">✕</button>
+                <span style="font-size:14px;font-weight:800;">1</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button type="button" data-action="copy-msg" data-msg-id="${selMsg.id}" class="chat-header-btn" title="نسخ">📋</button>
+                <button type="button" data-action="delete-msg" data-msg-id="${selMsg.id}" class="chat-header-btn" title="حذف">🗑️</button>
+              </div>
+            </div>
+          ` : `
+            <div class="chat-header">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <button type="button" data-action="close-chat" class="chat-header-btn">${state.lang === 'ar' ? '→' : '←'}</button>
+                <div style="min-width:0;">
+                  <div style="font-size:13.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(userA)} ↔ ${escapeHtml(userB)}</div>
+                  <div style="font-size:10.5px;opacity:0.85;">👑 معاينة الإدارة</div>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                ${renderReloadBtn(true)}
+              </div>
+            </div>
+          `}
+          <div id="chatMessagesContainer" class="chat-messages">
+            ${buildChatBubblesHtml(userA, userB, true)}
+          </div>
+        </div>
+      `;
+    }
 
     if (state.activeChatPartner) {
       const partner = state.activeChatPartner;
@@ -2110,28 +2148,57 @@
       const cTheme = CHAT_THEMES[state.chatTheme] || CHAT_THEMES.dark;
       const online = isUserOnline(partnerObj);
 
+      const selMsg = state.selectedMsgId ? db.messages.find(m => m.id === state.selectedMsgId && !m.deleted) : null;
+      const quickEmojis = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
       return `
         <div class="chat-screen ${cTheme.cls}">
-          <div class="chat-header">
-            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-              <button type="button" data-action="close-chat" class="chat-header-btn">${state.lang === 'ar' ? '→' : '←'}</button>
-              <button type="button" data-action="open-profile" data-alias="${escapeHtml(partner)}" style="display:flex;align-items:center;gap:8px;min-width:0;text-align:start;">
-                <div style="width:36px;height:36px;border-radius:50%;background:rgba(255,255,255,0.16);display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0;">
-                  ${escapeHtml(partnerObj?.avatar || '🕊️')}
-                </div>
-                <div style="min-width:0;">
-                  <div style="font-size:14px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(partner)}</div>
-                  <div style="font-size:10.5px;opacity:0.85;">${online ? t('onlineStatus') : t('offlineStatus')}</div>
-                </div>
-              </button>
+          ${selMsg ? `
+            <div class="chat-header">
+              <div style="display:flex;align-items:center;gap:10px;">
+                <button type="button" data-action="deselect-msg" class="chat-header-btn">✕</button>
+                <span style="font-size:14px;font-weight:800;">1</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button type="button" data-action="reply-msg" data-msg-id="${selMsg.id}" class="chat-header-btn" title="رد">↩️</button>
+                <button type="button" data-action="copy-msg" data-msg-id="${selMsg.id}" class="chat-header-btn" title="نسخ">📋</button>
+                ${canEditMessage(selMsg) ? `<button type="button" data-action="edit-msg" data-msg-id="${selMsg.id}" class="chat-header-btn" title="تعديل">✏️</button>` : ''}
+                ${canDeleteMessage(selMsg) ? `<button type="button" data-action="delete-msg" data-msg-id="${selMsg.id}" class="chat-header-btn" title="حذف">🗑️</button>` : ''}
+              </div>
             </div>
-            <div style="display:flex;align-items:center;gap:6px;">
-              ${!isFriend && friendStatus === 'none' ? `<button type="button" data-action="send-friend" data-alias="${escapeHtml(partner)}" class="btn btn-sm" style="background:rgba(255,255,255,0.16);color:#fff;">➕ ${t('friendRequestBtn')}</button>` : ''}
-              <button type="button" data-action="toggle-chat-themes" class="chat-header-btn" title="${t('chatThemeLabel')}">🎨</button>
-              ${renderReloadBtn(true)}
-              <button type="button" data-action="open-report" data-alias="${escapeHtml(partner)}" class="chat-header-btn" title="${t('reportBtn')}">🚩</button>
+            <div class="wa-emoji-overlay">
+              <div class="wa-emoji-pill">
+                <button type="button" data-action="toggle-custom-emoji" class="wa-plus-btn">+</button>
+                ${quickEmojis.map(em => `<button type="button" data-action="react-msg" data-msg-id="${selMsg.id}" data-emoji="${em}" class="emoji-react-btn">${em}</button>`).join('')}
+              </div>
+              ${state.showCustomEmojiBar ? `
+                <div class="wa-custom-emoji-box">
+                  <input id="customEmojiInput" class="input-box" type="text" placeholder="اكتب أي إيموجي..." style="height:34px;width:155px;font-size:13px;background:#2a3942;color:#fff;border:none;" />
+                  <button type="button" data-action="send-custom-emoji" data-msg-id="${selMsg.id}" class="btn btn-sm btn-primary" style="width:auto;height:34px;padding:0 12px;">إرسال</button>
+                </div>
+              ` : ''}
             </div>
-          </div>
+          ` : `
+            <div class="chat-header">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <button type="button" data-action="close-chat" class="chat-header-btn">${state.lang === 'ar' ? '→' : '←'}</button>
+                <button type="button" data-action="open-profile" data-alias="${escapeHtml(partner)}" style="display:flex;align-items:center;gap:8px;min-width:0;text-align:start;">
+                  <div style="width:36px;height:36px;border-radius:50%;background:rgba(255,255,255,0.16);display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0;">
+                    ${escapeHtml(partnerObj?.avatar || '🕊️')}
+                  </div>
+                  <div style="min-width:0;">
+                    <div style="font-size:14px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(partner)}</div>
+                    <div style="font-size:10.5px;opacity:0.85;">${online ? t('onlineStatus') : t('offlineStatus')}</div>
+                  </div>
+                </button>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                ${!isFriend && friendStatus === 'none' ? `<button type="button" data-action="send-friend" data-alias="${escapeHtml(partner)}" class="btn btn-sm" style="background:rgba(255,255,255,0.16);color:#fff;">➕ ${t('friendRequestBtn')}</button>` : ''}
+                <button type="button" data-action="toggle-chat-themes" class="chat-header-btn" title="${t('chatThemeLabel')}">🎨</button>
+                ${renderReloadBtn(true)}
+                <button type="button" data-action="open-report" data-alias="${escapeHtml(partner)}" class="chat-header-btn" title="${t('reportBtn')}">🚩</button>
+              </div>
+            </div>
+          `}
 
           ${state.showChatThemeMenu ? `
             <div style="padding:8px 12px;background:rgba(15,23,42,0.94);color:#fff;display:flex;align-items:center;gap:6px;overflow-x:auto;">
@@ -2535,38 +2602,6 @@
           <button type="submit" class="btn btn-primary">${t('saveChangeBtn')}</button>
         </form>
       `;
-    } else if (state.modal.type === 'msgActions') {
-      const msg = db.messages.find(m => m.id === state.modal.msgId);
-      if (!msg) {
-        state.modal = null;
-        root.innerHTML = '';
-        return;
-      }
-      const quickEmojis = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
-      const allowEdit = canEditMessage(msg);
-      const allowDelete = canDeleteMessage(msg);
-      content = `
-        <div class="modal-card" style="gap:10px;">
-          <div class="modal-head">
-            <span style="font-size:13px;font-weight:800;color:var(--brand-600);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(msg.text).slice(0, 42)}</span>
-            <button type="button" data-action="close-modal" class="modal-close">✕</button>
-          </div>
-          <div class="emoji-bar">
-            ${quickEmojis.map(em => `
-              <button type="button" data-action="react-msg" data-msg-id="${msg.id}" data-emoji="${em}" class="emoji-react-btn">${em}</button>
-            `).join('')}
-          </div>
-          <div class="input-row">
-            <input id="customEmojiInput" class="input-box" type="text" placeholder="أو اكتب أي إيموجي هنا..." style="height:38px;font-size:13px;" />
-            <button type="button" data-action="send-custom-emoji" data-msg-id="${msg.id}" class="btn btn-sm btn-soft" style="height:38px;padding:0 12px;white-space:nowrap;">تفاعل</button>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:6px;">
-            <button type="button" data-action="reply-msg" data-msg-id="${msg.id}" class="btn btn-outline" style="justify-content:flex-start;">↩️ رد على الرسالة</button>
-            ${allowEdit ? `<button type="button" data-action="edit-msg" data-msg-id="${msg.id}" class="btn btn-outline" style="justify-content:flex-start;">✏️ تعديل الرسالة</button>` : ''}
-            ${allowDelete ? `<button type="button" data-action="delete-msg" data-msg-id="${msg.id}" class="btn btn-danger-soft" style="height:40px;justify-content:flex-start;">🗑️ حذف الرسالة</button>` : ''}
-          </div>
-        </div>
-      `;
     } else if (state.modal.type === 'report') {
       content = `
         <div class="modal-card">
@@ -2590,11 +2625,15 @@
           </div>
           ${list.length > 0 ? list.map(alias => {
             const u = getUserByAlias(alias);
+            const isOwnerViewer = !!(state.currentUser && state.currentUser.isOwner && ownerAlias !== alias);
             return `
-              <button type="button" data-action="open-profile" data-alias="${escapeHtml(alias)}" class="card" style="display:flex;align-items:center;gap:10px;padding:10px;width:100%;text-align:start;">
-                <span style="font-size:20px;">${escapeHtml(u?.avatar || '🕊️')}</span>
-                <span style="font-size:13px;font-weight:800;">${escapeHtml(alias)}</span>
-              </button>
+              <div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px;">
+                <button type="button" data-action="open-profile" data-alias="${escapeHtml(alias)}" style="display:flex;align-items:center;gap:10px;flex:1;text-align:start;">
+                  <span style="font-size:20px;">${escapeHtml(u?.avatar || '🕊️')}</span>
+                  <span style="font-size:13px;font-weight:800;">${escapeHtml(alias)}</span>
+                </button>
+                ${isOwnerViewer ? `<button type="button" data-action="owner-open-pair" data-user-a="${escapeHtml(ownerAlias)}" data-user-b="${escapeHtml(alias)}" class="btn btn-sm btn-soft">💬 الشات</button>` : ''}
+              </div>
             `;
           }).join('') : `<div class="empty-box muted-text">${listType === 'following' ? t('noFollowingYet') : t('noFollowersYet')}</div>`}
         </div>
@@ -2734,7 +2773,7 @@
       return;
     }
 
-    const inChatThread = state.activeTab === 'chats' && !!state.activeChatPartner;
+    const inChatThread = state.activeTab === 'chats' && (!!state.activeChatPartner || !!state.ownerViewingPair);
     document.body.classList.toggle('in-chat', inChatThread);
     let body = '';
     if (state.activeTab === 'home') body = renderHomeTab();
@@ -2950,8 +2989,47 @@
         break;
       case 'close-chat':
         state.activeChatPartner = null;
+        state.ownerViewingPair = null;
+        state.selectedMsgId = null;
+        state.showCustomEmojiBar = false;
         state.showChatThemeMenu = false;
         render();
+        break;
+      case 'deselect-msg':
+        state.selectedMsgId = null;
+        state.showCustomEmojiBar = false;
+        render();
+        break;
+      case 'toggle-custom-emoji':
+        state.showCustomEmojiBar = !state.showCustomEmojiBar;
+        render();
+        setTimeout(() => {
+          const inp = document.getElementById('customEmojiInput');
+          if (inp) inp.focus();
+        }, 30);
+        break;
+      case 'copy-msg': {
+        const msg = db.messages.find(m => m.id === target.getAttribute('data-msg-id'));
+        if (msg && msg.text && navigator.clipboard) {
+          navigator.clipboard.writeText(msg.text).then(() => showToast('success', 'تم نسخ الرسالة ✓')).catch(() => {});
+        }
+        state.selectedMsgId = null;
+        state.showCustomEmojiBar = false;
+        render();
+        break;
+      }
+      case 'owner-open-pair':
+        if (state.currentUser && state.currentUser.isOwner) {
+          state.ownerViewingPair = {
+            userA: target.getAttribute('data-user-a'),
+            userB: target.getAttribute('data-user-b')
+          };
+          state.activeChatPartner = null;
+          state.selectedMsgId = null;
+          state.activeTab = 'chats';
+          state.modal = null;
+          render();
+        }
         break;
       case 'toggle-chat-themes':
         state.showChatThemeMenu = !state.showChatThemeMenu;
@@ -3120,13 +3198,16 @@
     const touch = e.touches[0];
     if (!touch) return;
     const msgId = row.getAttribute('data-msg-id');
+    const msgObj = db.messages.find(m => m.id === msgId);
+    if (!msgObj || msgObj.deleted) return;
     const timer = setTimeout(() => {
       if (msgTouchState && msgTouchState.msgId === msgId) {
         msgTouchState.triggeredLongPress = true;
-        state.modal = { type: 'msgActions', msgId };
-        renderModal();
+        state.selectedMsgId = msgId;
+        state.showCustomEmojiBar = false;
+        render();
       }
-    }, 450);
+    }, 420);
     msgTouchState = {
       msgId,
       row,
@@ -3173,9 +3254,13 @@
   document.addEventListener('contextmenu', (e) => {
     const row = e.target.closest('.msg-row[data-msg-id]');
     if (!row) return;
+    const msgId = row.getAttribute('data-msg-id');
+    const msgObj = db.messages.find(m => m.id === msgId);
+    if (!msgObj || msgObj.deleted) return;
     e.preventDefault();
-    state.modal = { type: 'msgActions', msgId: row.getAttribute('data-msg-id') };
-    renderModal();
+    state.selectedMsgId = msgId;
+    state.showCustomEmojiBar = false;
+    render();
   });
 
   setInterval(() => {

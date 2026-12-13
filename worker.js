@@ -118,6 +118,15 @@ export class BodrumRoom {
     this.vapidKeys = null;
     this.pushSubs = null;
     this.sessions = new Set();
+    this.sessionAliases = new Map();
+  }
+
+  getOnlineAliases() {
+    const set = new Set();
+    for (const alias of this.sessionAliases.values()) {
+      if (alias) set.add(alias);
+    }
+    return Array.from(set);
   }
 
   async getDb() {
@@ -256,7 +265,7 @@ export class BodrumRoom {
 
       const db = await this.getDb();
       try {
-        server.send(JSON.stringify({ type: 'full_state', db }));
+        server.send(JSON.stringify({ type: 'full_state', db, onlineAliases: this.getOnlineAliases() }));
       } catch (_) {}
 
       server.addEventListener('message', async (ev) => {
@@ -264,6 +273,11 @@ export class BodrumRoom {
           const msg = JSON.parse(ev.data);
           if (msg && msg.type === 'typing' && msg.fromAlias && msg.toAlias) {
             this.broadcast(msg, server);
+          } else if (msg && msg.type === 'presence' && msg.alias) {
+            this.sessionAliases.set(server, msg.alias);
+            const dbNow = await this.getDb();
+            this.touchUserByAlias(dbNow, msg.alias);
+            this.broadcast({ type: 'presence_update', onlineAliases: this.getOnlineAliases() });
           } else if (msg && msg.type === 'ping') {
             server.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
           }
@@ -272,9 +286,15 @@ export class BodrumRoom {
 
       server.addEventListener('close', () => {
         this.sessions.delete(server);
+        if (this.sessionAliases.delete(server)) {
+          this.broadcast({ type: 'presence_update', onlineAliases: this.getOnlineAliases() });
+        }
       });
       server.addEventListener('error', () => {
         this.sessions.delete(server);
+        if (this.sessionAliases.delete(server)) {
+          this.broadcast({ type: 'presence_update', onlineAliases: this.getOnlineAliases() });
+        }
       });
 
       return new Response(null, { status: 101, webSocket: client });
@@ -287,7 +307,7 @@ export class BodrumRoom {
 
     if (url.pathname === '/api/state' && request.method === 'GET') {
       const db = await this.getDb();
-      return Response.json({ ok: true, db });
+      return Response.json({ ok: true, db, onlineAliases: this.getOnlineAliases() });
     }
 
     if (url.pathname === '/api/action' && request.method === 'POST') {
@@ -326,13 +346,13 @@ export class BodrumRoom {
         return Response.json(result, { status: 400 });
       }
       await this.saveDb();
-      this.broadcast({ type: 'full_state', db });
+      this.broadcast({ type: 'full_state', db, onlineAliases: this.getOnlineAliases() });
 
       if (result.pushTarget && result.pushPayload) {
         this.ctx.waitUntil(this.sendPushToAlias(result.pushTarget, result.pushPayload));
       }
 
-      return Response.json({ ok: true, db, data: result.data || null });
+      return Response.json({ ok: true, db, onlineAliases: this.getOnlineAliases(), data: result.data || null });
     }
 
     return new Response('Not Found', { status: 404 });
@@ -455,8 +475,12 @@ export class BodrumRoom {
         if (!isOwner && msg.senderAlias !== requesterAlias) return { ok: false, error: 'forbidden' };
         const ageMs = Date.now() - new Date(msg.createdAt).getTime();
         if (!isOwner && ageMs > 24 * 60 * 60 * 1000) return { ok: false, error: 'delete_window_expired' };
-        db.messages = db.messages.filter(m => m.id !== msgId);
-        return { ok: true };
+        msg.deleted = true;
+        msg.deletedByOwner = !!(isOwner && msg.senderAlias !== requesterAlias);
+        msg.text = '';
+        msg.reactions = {};
+        msg.replyTo = null;
+        return { ok: true, data: msg };
       }
 
       case 'editMessage': {
